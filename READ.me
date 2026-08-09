@@ -1,0 +1,19 @@
+# Rust TCP Port Scanner
+
+A lightning-fast, highly concurrent TCP port scanner written purely in Rust.
+
+This tool utilizes a multi-threaded architecture with Multi-Producer, Single-Consumer (MPSC) channels to scan all 65,535 TCP ports on a target IPv4 or IPv6 address. It features a custom command-line argument parser and relies entirely on the Rust standard library.
+
+## Features
+
+* **Zero Dependencies:** No external crates (not even `clap` or `tokio`). Pure `std::net` and `std::thread`.
+* **MPSC Concurrency:** safely aggregates open port discoveries across dozens of parallel threads.
+* **Adjustable Workload:** Thread count is completely customizable via the `-j` flag.
+* **Smart Timeouts:** Implements a strict 500ms TCP connection timeout to prevent hanging on silently dropped packets.
+
+## Compilation
+
+Build the binary with release optimizations:
+
+```bash
+cargo build --release

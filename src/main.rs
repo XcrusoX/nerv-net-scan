@@ -7,117 +7,196 @@ use std::sync::mpsc::{Sender, channel};
 use std::thread;
 use std::time::Duration;
 
-const MAX: u16 = 65535;
+const MAX_PORT: u16 = 65535;
+const DEFAULT_THREADS: u16 = 4;
 
+#[derive(Debug, PartialEq, Eq)]
 struct Arguments {
-    flag: String,
     ipaddr: IpAddr,
     threads: u16,
 }
 
 impl Arguments {
-    fn new(args: &[String]) -> Result<Arguments, &'static str> {
+    fn parse(args: &[String]) -> Result<Arguments, &'static str> {
         if args.len() < 2 {
             return Err("not enough arguments");
-        } else if args.len() > 4 {
+        }
+        if args.len() > 4 {
             return Err("too many arguments");
         }
 
-        let first_arg = args[1].clone();
-        if let Ok(ipaddr) = IpAddr::from_str(&first_arg) {
-            return Ok(Arguments {
-                flag: String::from(""),
-                ipaddr,
-                threads: 4,
-            });
-        } else {
-            let flag = first_arg.clone();
-            if (flag.contains("-h") || flag.contains("-help")) && args.len() == 2 {
-                println!(
-                    "usage: -j to select how many threads you want\r\n-h or -help to show this help message"
-                );
+        let first = &args[1];
+        if first == "-h" || first == "--help" || first == "-help" {
+            if args.len() == 2 {
                 return Err("help");
-            } else if flag.contains("-h") || flag.contains("-help") {
-                return Err("too many arguments");
-            } else if flag.contains("-j") {
-                if args.len() < 4 {
-                    return Err("not enough arguments for -j flag");
-                }
-                let threads = match args[2].parse::<u16>() {
-                    Ok(s) => s,
-                    Err(_) => return Err("failed to parse thread number"),
-                };
-                let ipaddr = match IpAddr::from_str(&args[3]) {
-                    Ok(s) => s,
-                    Err(_) => return Err("not a valid IPADDR, must be IPv4 or IPv6"),
-                };
-                return Ok(Arguments {
-                    flag,
-                    ipaddr,
-                    threads,
-                });
-            } else {
-                return Err("invalid syntax");
             }
+            return Err("too many arguments");
         }
+
+        if let Ok(ipaddr) = IpAddr::from_str(first) {
+            if args.len() > 2 {
+                return Err("unexpected extra arguments");
+            }
+            return Ok(Arguments {
+                ipaddr,
+                threads: DEFAULT_THREADS,
+            });
+        }
+
+        if first == "-j" {
+            if args.len() < 4 {
+                return Err("not enough arguments for -j flag");
+            }
+            let threads = args[2]
+                .parse::<u16>()
+                .map_err(|_| "failed to parse thread count")?;
+            if threads == 0 {
+                return Err("thread count must be at least 1");
+            }
+            let ipaddr = IpAddr::from_str(&args[3])
+                .map_err(|_| "not a valid IP address (must be IPv4 or IPv6)")?;
+            return Ok(Arguments { ipaddr, threads });
+        }
+
+        Err("invalid syntax")
     }
 }
 
-fn scan(tx: Sender<u16>, start_port: u16, addr: IpAddr, num_threads: u16) {
-    let mut port: u16 = start_port + 1;
-    let timeout = Duration::from_millis(500);
-
-    loop {
+fn scan_range(
+    tx: Sender<u16>,
+    start_port: u16,
+    end_port: u16,
+    addr: IpAddr,
+    step: u16,
+    timeout: Duration,
+) {
+    let mut port = start_port;
+    while port <= end_port {
         let socket_addr = SocketAddr::new(addr, port);
-        if let Ok(_) = TcpStream::connect_timeout(&socket_addr, timeout) {
+        if TcpStream::connect_timeout(&socket_addr, timeout).is_ok() {
             print!(".");
             let _ = io::stdout().flush();
-            tx.send(port).unwrap();
+            if tx.send(port).is_err() {
+                break;
+            }
         }
-
-        if (MAX - port) < num_threads {
+        if end_port - port < step {
             break;
         }
-        port += num_threads;
+        port += step;
     }
+}
+
+fn run_scan(addr: IpAddr, threads: u16, end_port: u16, timeout: Duration) -> Vec<u16> {
+    let (tx, rx) = channel();
+    let mut handles = Vec::with_capacity(threads as usize);
+
+    for i in 0..threads {
+        let start_port = i.saturating_add(1);
+        if start_port > end_port {
+            break;
+        }
+        let tx = tx.clone();
+        handles.push(thread::spawn(move || {
+            scan_range(tx, start_port, end_port, addr, threads, timeout);
+        }));
+    }
+    drop(tx);
+
+    let mut open_ports: Vec<u16> = rx.into_iter().collect();
+    for handle in handles {
+        let _ = handle.join();
+    }
+    open_ports.sort_unstable();
+    open_ports
 }
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    let program = args[0].clone();
+    let program = args.first().map(String::as_str).unwrap_or("nerv-net-scan");
 
-    let arguments = Arguments::new(&args).unwrap_or_else(|err| {
-        if err.contains("help") {
+    let arguments = Arguments::parse(&args).unwrap_or_else(|err| {
+        if err == "help" {
+            println!("Usage: {program} [-j <threads>] <ip_addr>");
             process::exit(0);
-        } else {
-            eprintln!("{} problem parsing arguments: {}", program, err);
-            process::exit(1);
         }
+        eprintln!("{program}: {err}");
+        eprintln!("Try '{program} --help' for usage.");
+        process::exit(1);
     });
 
-    let num_threads = arguments.threads;
-    let addr = arguments.ipaddr;
-    let (tx, rx) = channel();
+    println!(
+        "\x1b[1;36m[MAGI-NET]\x1b[0m Scanning {} with {} threads...",
+        arguments.ipaddr, arguments.threads
+    );
 
-    println!("Scanning target: {} with {} threads...", addr, num_threads);
-
-    for i in 0..num_threads {
-        let tx = tx.clone();
-        thread::spawn(move || {
-            scan(tx, i, addr, num_threads);
-        });
-    }
-
-    let mut out = vec![];
-    drop(tx); // Drop original sender so rx iterator knows when all threads finish
-
-    for p in rx {
-        out.push(p);
-    }
+    let open = run_scan(
+        arguments.ipaddr,
+        arguments.threads,
+        MAX_PORT,
+        Duration::from_millis(500),
+    );
 
     println!();
-    out.sort();
-    for v in out {
-        println!("{} is open", v);
+    for port in open {
+        println!("{port} is open");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn parses_default_and_threaded_args() {
+        let args = vec!["nerv-net-scan".into(), "127.0.0.1".into()];
+        assert_eq!(
+            Arguments::parse(&args),
+            Ok(Arguments {
+                ipaddr: IpAddr::from_str("127.0.0.1").unwrap(),
+                threads: 4,
+            })
+        );
+
+        let args_j = vec![
+            "nerv-net-scan".into(),
+            "-j".into(),
+            "16".into(),
+            "::1".into(),
+        ];
+        assert_eq!(
+            Arguments::parse(&args_j),
+            Ok(Arguments {
+                ipaddr: IpAddr::from_str("::1").unwrap(),
+                threads: 16,
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_zero_threads() {
+        let args = vec![
+            "nerv-net-scan".into(),
+            "-j".into(),
+            "0".into(),
+            "127.0.0.1".into(),
+        ];
+        assert_eq!(
+            Arguments::parse(&args),
+            Err("thread count must be at least 1")
+        );
+    }
+
+    #[test]
+    fn finds_local_ephemeral_listener() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let addr = IpAddr::from_str("127.0.0.1").unwrap();
+
+        let (tx, rx) = channel();
+        scan_range(tx, port, port, addr, 1, Duration::from_millis(200));
+        let found: Vec<u16> = rx.into_iter().collect();
+        assert_eq!(found, vec![port]);
     }
 }
